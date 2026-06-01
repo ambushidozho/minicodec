@@ -11,19 +11,6 @@ from .jpegish import IJpegishConfig, encode_iframe, decode_iframe
 from .pframe import PFrameConfig, encode_pframe, decode_pframe
 from .metrics import psnr_u8
 
-
-# def downsample2x_gray(gray: bytes, w: int, h: int) -> bytes:
-#     w2, h2 = w // 2, h // 2
-#     out = bytearray(w2 * h2)
-#     idx = 0
-#     for y in range(0, h, 2):
-#         row = y * w
-#         for x in range(0, w, 2):
-#             out[idx] = gray[row + x]
-#             idx += 1
-#     return bytes(out)
-
-
 @dataclass
 class Shared:
     lock: threading.Lock
@@ -54,7 +41,6 @@ def capture_thread_fn(cam: FFMpegCameraNV12, shared: Shared, cap_w: int, cap_h: 
                 if shared.stop:
                     return
             gray = cam.read_frame_gray()
-            # small = downsample2x_gray(gray, cap_w, cap_h)
             small = gray
             with shared.lock:
                 shared.latest_raw = small

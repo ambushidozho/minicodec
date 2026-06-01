@@ -207,14 +207,23 @@ python -m minicodec live --codec-fps 15 --gop 8 --search 8 --qi 55 --qp 55 --bs 
 
 
 python -m minicodec live --codec-fps 8 --gop 8 --search 8 --qi 40 --qp 40 --bs 32 
-python -m minicodec live --codec-fps 8 --gop 8 --search 8 --qi 40 --qp 40 --bs 16 
+python -m minicodec live --codec-fps 12 --gop 8 --search 8 --qi 40 --qp 40 --bs 16 
 
 
 
-
-python -m minicodec record --seconds 5 --codec-fps 8 --out demo.mcv --gop 8 --search 8 --qi 55 --qp 50
+python -m minicodec record --seconds 10 --out demo.mcv --gop 15 --b-frames 1 --qi 35 --qp 35 --qb 40 --save-raw
 python -m minicodec stats --in demo.mcv
 python -m minicodec play --in demo.mcv
+
+
+python -m minicodec record --seconds 10 --out demo_no_b.mcv --gop 12 --b-frames 0 --qi 35 --qp 35 --qb 40 --save-raw
+python -m minicodec stats --in demo_no_b.mcv
+python -m minicodec stats --in demo_no_b.mcv --compare --device 0
+python -m minicodec play --in demo_no_b.mcv
+
+
+python -m minicodec record --seconds 10 --out demo.mcv --gop 12 --b-frames 2 --save-raw
+
 
 
 

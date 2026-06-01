@@ -5,14 +5,15 @@ import time
 
 from .container import read_header, iter_frames
 from .jpegish import decode_iframe
-from .pframe import decode_pframe
-
+from .pframe import decode_pframe, decode_bframe
 
 def run_play(path: str) -> None:
     with open(path, "rb") as f:
-        hdr = read_header(f)
+        hdr, mpeg_params = read_header(f)
         w, h, fps = hdr.width, hdr.height, hdr.fps
-
+        print(f"▶️ Playing {path} {w}x{h} @ {fps} fps")
+        
+        # Запускаем ffplay
         play_cmd = [
             "ffplay",
             "-hide_banner",
@@ -23,46 +24,64 @@ def run_play(path: str) -> None:
             "-video_size", f"{w}x{h}",
             "-framerate", str(fps),
             "-i", "pipe:0",
+            "-autoexit",  # <- закрывается после окончания видео
         ]
-        proc = subprocess.Popen(play_cmd, stdin=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        proc = subprocess.Popen(play_cmd, stdin=subprocess.PIPE)
         assert proc.stdin is not None
 
-        ref_dec = bytes([0]) * (w * h)
-
-        period = 1.0 / max(1, fps)
-        next_t = time.time()
-
-        try:
-            for t, payload in iter_frames(f):
-                if proc.poll() is not None:
-                    break
-
-                if t == b"I":
-                    dec = decode_iframe(payload)
-                elif t == b"P":
-                    dec = decode_pframe(payload, ref_dec)
+        # Читаем все кадры
+        all_frames = list(iter_frames(f))
+        print(f"Total frames: {len(all_frames)}")
+        
+        # Декодируем I и P
+        decoded_ip = {}
+        all_decoded = []
+        
+        print("Decoding I/P frames...")
+        for idx, (ftype, payload) in enumerate(all_frames):
+            if ftype == b'I':
+                dec = decode_iframe(payload)
+                decoded_ip[idx] = dec
+                all_decoded.append((idx, dec))
+            elif ftype == b'P':
+                ref_idx = max([i for i in decoded_ip.keys() if i < idx])
+                dec = decode_pframe(payload, decoded_ip[ref_idx])
+                decoded_ip[idx] = dec
+                all_decoded.append((idx, dec))
+        
+        # Декодируем B
+        print("Decoding B frames...")
+        for idx, (ftype, payload) in enumerate(all_frames):
+            if ftype == b'B':
+                past_idx = max([i for i in decoded_ip.keys() if i < idx])
+                future_idx = min([i for i in decoded_ip.keys() if i > idx], default=None)
+                
+                if future_idx is None:
+                    print(f"  B {idx} skipped (no future reference)")
+                    continue
+                
+                magic = payload[:4]
+                
+                if magic == b'BFR2':
+                    dec = decode_bframe(payload, decoded_ip[past_idx], decoded_ip[future_idx])
+                    pts = (past_idx + future_idx) // 2
                 else:
-                    raise ValueError(f"Unknown frame type {t!r}")
-
-                ref_dec = dec
-                proc.stdin.write(dec)
-
-                # тайминг воспроизведения
-                next_t += period
-                sleep = next_t - time.time()
-                if sleep > 0:
-                    time.sleep(sleep)
-                else:
-                    next_t = time.time()
-
-        except BrokenPipeError:
-            pass
-        finally:
-            try:
-                proc.terminate()
-            except Exception:
-                pass
-
+                    dec = decode_pframe(payload, decoded_ip[past_idx])
+                    pts = past_idx + 1
+                
+                all_decoded.append((pts, dec))
+        
+        # Сортируем по PTS
+        all_decoded.sort(key=lambda x: x[0])
+        
+        print(f"\nSending {len(all_decoded)} frames to ffplay...")
+        for pts, dec in all_decoded:
+            proc.stdin.write(dec)
+        
+        # Закрываем stdin и ждем завершения ffplay (с -autoexit он закроется сам)
+        proc.stdin.close()
+        proc.wait()
+        print("✅ Done")
 
 def main(argv=None):
     p = argparse.ArgumentParser()

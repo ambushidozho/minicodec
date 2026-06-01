@@ -1,130 +1,371 @@
-from __future__ import annotations
 import argparse
 import threading
 import time
+import queue
+import struct
 from dataclasses import dataclass
-from typing import Optional
+from typing import Optional, List, Tuple, Deque, Dict
+from collections import deque
 
 from .camera import CameraConfig, FFMpegCameraNV12
-from .container import MCVHeader, write_header, write_frame
+from .container import MCVHeader, MPEGParams, write_header, write_frame
 from .jpegish import IJpegishConfig, encode_iframe, decode_iframe
-from .pframe import PFrameConfig, encode_pframe, decode_pframe
+from .pframe import PFrameConfig, encode_pframe, decode_pframe, encode_bframe, decode_bframe
+from .metrics import psnr_u8
 
 
-def downsample2x_gray(gray: bytes, w: int, h: int) -> bytes:
-    w2, h2 = w // 2, h // 2
-    out = bytearray(w2 * h2)
-    idx = 0
-    for y in range(0, h, 2):
-        row = y * w
-        for x in range(0, w, 2):
-            out[idx] = gray[row + x]
-            idx += 1
-    return bytes(out)
+def calculate_psnr(original: bytes, decoded: bytes) -> float:
+    """Calculate PSNR between two raw frames"""
+    if len(original) != len(decoded):
+        return 0.0
+    
+    mse = 0.0
+    for a, b in zip(original, decoded):
+        diff = a - b
+        mse += diff * diff
+    
+    mse /= len(original)
+    if mse == 0:
+        return 100.0
+    
+    max_pixel = 255.0
+    psnr = 10 * (max_pixel * max_pixel / mse) ** 0.1  # Fixed: 10 * log10(...)
+    # Правильная формула:
+    import math
+    psnr = 10 * math.log10((max_pixel * max_pixel) / mse)
+    return psnr
 
 
 @dataclass
-class Shared:
-    lock: threading.Lock
-    latest_raw: Optional[bytes] = None
-    stop: bool = False
+class FrameBuffer:
+    idx: int
+    pts: int
+    raw: bytes
+    frame_type: Optional[str] = None
+    dts: Optional[int] = None
 
 
-def capture_thread_fn(cam: FFMpegCameraNV12, shared: Shared, cap_w: int, cap_h: int):
-    try:
-        while True:
-            with shared.lock:
-                if shared.stop:
-                    return
-            gray = cam.read_frame_gray()
-            # small = downsample2x_gray(gray, cap_w, cap_h)
-            small = gray
-            with shared.lock:
-                shared.latest_raw = small
-    except Exception:
-        with shared.lock:
-            shared.stop = True
+class MPEGGOPEncoder:
+    def __init__(self, gop_size: int, b_frame_count: int = 2, open_gop: bool = False):
+        self.gop_size = gop_size
+        self.b_frame_count = b_frame_count
+        self.open_gop = open_gop
+        self.frame_buffer: Deque[FrameBuffer] = deque()
+        self.next_pts = 0
+        self.frame_idx = 0
+        
+    def add_frame(self, raw: bytes) -> Optional[List[Tuple[int, int, str, bytes]]]:
+        frame = FrameBuffer(idx=self.frame_idx, pts=self.next_pts, raw=raw)
+        self.frame_buffer.append(frame)
+        self.frame_idx += 1
+        self.next_pts += 1
+        
+        if len(self.frame_buffer) >= self.gop_size:
+            return self._flush_gop()
+        return None
+    
+    def _flush_gop(self) -> List[Tuple[int, int, str, bytes]]:
+        if len(self.frame_buffer) == 0:
+            return []
+        
+        frames = list(self.frame_buffer)
+        self.frame_buffer.clear()
+        
+        num_frames = len(frames)
+        
+        for i, f in enumerate(frames):
+            if i == 0:
+                f.frame_type = "I"
+            elif i == num_frames - 1:
+                pattern_pos = i % (self.b_frame_count + 1)
+                if pattern_pos == 0:
+                    f.frame_type = "P"
+                else:
+                    f.frame_type = "P"  # B -> P в конце
+            else:
+                if i % (self.b_frame_count + 1) == 0:
+                    f.frame_type = "P"
+                else:
+                    f.frame_type = "B"
+        
+        encoded_order = []
+        i_frame = frames[0]
+        encoded_order.append((i_frame.idx, i_frame.pts, i_frame.frame_type, i_frame.raw))
+        
+        p_positions = [i for i, f in enumerate(frames) if f.frame_type == "P" and i != 0]
+        
+        for p_idx, p_pos in enumerate(p_positions):
+            p_frame = frames[p_pos]
+            encoded_order.append((p_frame.idx, p_frame.pts, p_frame.frame_type, p_frame.raw))
+            
+            prev_pos = p_positions[p_idx - 1] if p_idx > 0 else 0
+            for b_pos in range(prev_pos + 1, p_pos):
+                if frames[b_pos].frame_type == "B":
+                    encoded_order.append((frames[b_pos].idx, frames[b_pos].pts, 
+                                        frames[b_pos].frame_type, frames[b_pos].raw))
+        
+        if p_positions:
+            last_p_pos = p_positions[-1]
+            for b_pos in range(last_p_pos + 1, num_frames - 1):
+                if frames[b_pos].frame_type == "B":
+                    encoded_order.append((frames[b_pos].idx, frames[b_pos].pts,
+                                        frames[b_pos].frame_type, frames[b_pos].raw))
+        
+        return encoded_order
+    
+    def finish(self) -> List[Tuple[int, int, str, bytes]]:
+        if not self.frame_buffer:
+            return []
+        
+        frames = list(self.frame_buffer)
+        for i in range(len(frames) - 1, -1, -1):
+            if i == 0:
+                continue
+            elif i % (self.b_frame_count + 1) == 0:
+                continue
+            else:
+                frames[i].frame_type = "P"
+        
+        self.frame_buffer = deque(frames)
+        return self._flush_gop()
 
 
-def run_record(device: int, fps: int, codec_fps: float, seconds: float, out_path: str,
-               gop: int, bs: int, search: int, qi: int, qp: int) -> None:
-    cap_w, cap_h = 640, 480
+def run_record(device: int, fps: int, seconds: int, out_path: str,
+               gop: int, bs: int, search: int, qi: int, qp: int, qb: int = None,
+               b_frames: int = 2, open_gop: bool = False, save_raw: bool = False) -> None:
+    """
+    Запись видео с правильным MPEG порядком I/P/B кадров.
+    Если save_raw=True, сохраняет сырые кадры в файл .raw
+    """
     w, h = 640, 480
     frame_size = w * h
-
-    cam = FFMpegCameraNV12(CameraConfig(device_index=device, width=cap_w, height=cap_h, fps=fps, pixel_format="nv12"))
+    target_frames = int(fps * seconds)
+    
+    effective_gop = ((gop - 1) // (b_frames + 1)) * (b_frames + 1) + 1
+    if effective_gop != gop:
+        print(f"⚠️ Корректируем GOP с {gop} на {effective_gop} для B={b_frames}")
+        gop = effective_gop
+    
+    if qb is None:
+        qb = min(qp + 5, 51)
+    
+    print(f"📹 MPEG Запись: {target_frames} кадров")
+    print(f"   GOP: {gop} ({'открытый' if open_gop else 'закрытый'})")
+    print(f"   B-кадры: {b_frames}  Паттерн: I + {b_frames}B + P + {b_frames}B + P...")
+    print(f"   Качество: I={qi}, P={qp}, B={qb}")
+    
+    # Запуск камеры
+    cam = FFMpegCameraNV12(CameraConfig(device_index=device, width=w, height=h, fps=fps))
     cam.start()
-
-    shared = Shared(lock=threading.Lock())
-    t_cap = threading.Thread(target=capture_thread_fn, args=(cam, shared, cap_w, cap_h), daemon=True)
+    
+    frame_queue = queue.Queue()
+    stop_flag = threading.Event()
+    
+    def capture_thread():
+        try:
+            while not stop_flag.is_set():
+                gray = cam.read_frame_gray()
+                frame_queue.put(gray)
+        except Exception as e:
+            print(f"❌ Ошибка захвата: {e}")
+            stop_flag.set()
+    
+    t_cap = threading.Thread(target=capture_thread, daemon=True)
     t_cap.start()
-
+    
+    mpeg_encoder = MPEGGOPEncoder(gop_size=gop, b_frame_count=b_frames, open_gop=open_gop)
+    decoded_frames: Dict[int, bytes] = {}
+    
     ij_cfg = IJpegishConfig(width=w, height=h, quality=qi)
     p_cfg = PFrameConfig(width=w, height=h, bs=bs, search=search, quality=qp)
-
-    period = 1.0 / max(0.1, codec_fps)
-    next_t = time.time()
-
-    ref_dec = bytes([0]) * frame_size
-    frame_idx = 0
-
-    t_end = time.time() + seconds
-    out_fps = int(round(codec_fps))
-
+    b_cfg = PFrameConfig(width=w, height=h, bs=bs, search=search, quality=qb)
+    
+    captured_count = 0
+    encoded_count = 0
+    psnr_sum = 0.0
+    psnr_count = 0
+    
+    # Файл для сырых кадров
+    raw_file = None
+    if save_raw:
+        raw_path = out_path.replace('.mcv', '_raw.raw')
+        raw_file = open(raw_path, 'wb')
+        print(f"💾 Сырые кадры будут сохранены в {raw_path}")
+    
     with open(out_path, "wb") as f:
-        write_header(f, MCVHeader(width=w, height=h, fps=out_fps, gop=gop, bs=bs, search=search, qi=qi, qp=qp))
-        print(f"Recording to {out_path} for {seconds}s at codec_fps≈{codec_fps} ...")
-        print(f"Params: gop={gop} bs={bs} search={search} qi={qi} qp={qp}")
-
-        while time.time() < t_end:
-            now = time.time()
-            if now < next_t:
-                time.sleep(min(0.005, next_t - now))
-                continue
-            next_t = now + period
-
-            with shared.lock:
-                if shared.stop:
+        header = MCVHeader(width=w, height=h, fps=fps, gop=gop, 
+                        bs=bs, search=search, qi=qi, qp=qp)
+        mpeg_params = MPEGParams(b_frames=b_frames, open_gop=open_gop)
+        write_header(f, header, mpeg_params)
+        
+        print(f"Запись в {out_path}...")
+        
+        while captured_count < target_frames and not stop_flag.is_set():
+            try:
+                raw = frame_queue.get(timeout=1.0)
+                captured_count += 1
+                
+                # Сохраняем сырой кадр
+                if raw_file:
+                    raw_file.write(raw)
+                
+                ready_frames = mpeg_encoder.add_frame(raw)
+                
+                if ready_frames:
+                    for frame_idx, pts, frame_type, raw_frame in ready_frames:
+                        print(f"  Кодирование [{frame_idx}] PTS={pts} DTS={encoded_count}: {frame_type}", end="")
+                        
+                        if frame_type == "I":
+                            payload = encode_iframe(raw_frame, ij_cfg)
+                            write_frame(f, b"I", payload)
+                            decoded = decode_iframe(payload)
+                            decoded_frames[pts] = decoded
+                            
+                            # Считаем PSNR
+                            psnr = calculate_psnr(raw_frame, decoded)
+                            psnr_sum += psnr
+                            psnr_count += 1
+                            print(f" (размер: {len(payload)} байт, PSNR={psnr:.2f} dB)")
+                            
+                        elif frame_type == "P":
+                            ref_pts = None
+                            ref_frame = None
+                            for candidate_pts in sorted(decoded_frames.keys()):
+                                if candidate_pts < pts:
+                                    ref_pts = candidate_pts
+                                    ref_frame = decoded_frames[candidate_pts]
+                                else:
+                                    break
+                            
+                            if ref_frame is None:
+                                print(" ⚠️ Нет референса, пропускаем...")
+                                continue
+                            
+                            payload = encode_pframe(raw_frame, ref_frame, p_cfg)
+                            write_frame(f, b"P", payload)
+                            decoded = decode_pframe(payload, ref_frame)
+                            decoded_frames[pts] = decoded
+                            
+                            psnr = calculate_psnr(raw_frame, decoded)
+                            psnr_sum += psnr
+                            psnr_count += 1
+                            print(f" (ref=PTS={ref_pts}, размер={len(payload)} байт, PSNR={psnr:.2f} dB")
+                            
+                        elif frame_type == "B":
+                            past_pts = None
+                            past_frame = None
+                            future_pts = None
+                            future_frame = None
+                            
+                            for candidate_pts in sorted(decoded_frames.keys()):
+                                if candidate_pts < pts:
+                                    past_pts = candidate_pts
+                                    past_frame = decoded_frames[candidate_pts]
+                                elif candidate_pts > pts and future_frame is None:
+                                    future_pts = candidate_pts
+                                    future_frame = decoded_frames[candidate_pts]
+                            
+                            if past_frame is None:
+                                print(" ⚠️ Нет прошлого референса, пропускаем...")
+                                continue
+                            
+                            if future_frame is not None:
+                                payload = encode_bframe(raw_frame, past_frame, future_frame, b_cfg)
+                                write_frame(f, b"B", payload)
+                                decoded = decode_bframe(payload, past_frame, future_frame)
+                                print(f" (bidir: past={past_pts} future={future_pts}, размер={len(payload)} байт", end="")
+                            else:
+                                payload = encode_pframe(raw_frame, past_frame, b_cfg)
+                                write_frame(f, b"P", payload)
+                                decoded = decode_pframe(payload, past_frame)
+                                print(f" (forward as P: past={past_pts}, размер={len(payload)} байт", end="")
+                            
+                            psnr = calculate_psnr(raw_frame, decoded)
+                            psnr_sum += psnr
+                            psnr_count += 1
+                            print(f", PSNR={psnr:.2f} dB")
+                        
+                        encoded_count += 1
+                        
+                        if len(decoded_frames) > gop * 2:
+                            keys = sorted(decoded_frames.keys())
+                            for old_pts in keys[:-gop]:
+                                del decoded_frames[old_pts]
+                
+                if captured_count % 30 == 0:
+                    avg_psnr = psnr_sum / psnr_count if psnr_count > 0 else 0
+                    print(f"  Захвачено: {captured_count}/{target_frames}, Закодировано: {encoded_count}, Средний PSNR: {avg_psnr:.2f} dB")
+                    
+            except queue.Empty:
+                if captured_count >= target_frames:
                     break
-                raw = shared.latest_raw
-
-            if raw is None:
                 continue
-
-            is_i = (frame_idx == 0) or (frame_idx % gop == 0)
-
-            if is_i:
-                payload = encode_iframe(raw, ij_cfg)
-                dec = decode_iframe(payload)
+        
+        # Кодируем остаток
+        print("\n  Завершаем последний GOP...")
+        remaining = mpeg_encoder.finish()
+        
+        for frame_idx, pts, frame_type, raw_frame in remaining:
+            print(f"  Кодирование [{frame_idx}] PTS={pts}: {frame_type}", end="")
+            
+            if frame_type == "I":
+                payload = encode_iframe(raw_frame, ij_cfg)
                 write_frame(f, b"I", payload)
+                decoded = decode_iframe(payload)
             else:
-                payload = encode_pframe(raw, ref_dec, p_cfg)
-                dec = decode_pframe(payload, ref_dec)
+                ref_pts = max([p for p in decoded_frames.keys() if p < pts], default=None)
+                if ref_pts is None:
+                    print(" ❌ Нет референса!")
+                    continue
+                payload = encode_pframe(raw_frame, decoded_frames[ref_pts], p_cfg)
                 write_frame(f, b"P", payload)
-
-            ref_dec = dec
-            frame_idx += 1
-
-    with shared.lock:
-        shared.stop = True
+                decoded = decode_pframe(payload, decoded_frames[ref_pts])
+            
+            psnr = calculate_psnr(raw_frame, decoded)
+            psnr_sum += psnr
+            psnr_count += 1
+            print(f" (размер={len(payload)} байт, PSNR={psnr:.2f} dB)")
+            encoded_count += 1
+        
+        avg_psnr = psnr_sum / psnr_count if psnr_count > 0 else 0
+        print(f"\n💾 Закодировано {encoded_count} кадров в {out_path}")
+        print(f"📊 Средний PSNR за время кодирования: {avg_psnr:.2f} dB")
+    
+    if raw_file:
+        raw_file.close()
+        print(f"💾 Сырые кадры сохранены. Для сравнения используйте:")
+        print(f"   python -m minicodec stats --raw {raw_path} --in {out_path}")
+    
+    stop_flag.set()
+    t_cap.join(timeout=2.0)
     cam.close()
-    print("Done.")
+    print("✅ Готово.")
 
 
 def main(argv=None):
-    p = argparse.ArgumentParser()
+    p = argparse.ArgumentParser(description="MPEG-подобный рекордер с правильным порядком I/P/B")
     p.add_argument("--device", type=int, default=0)
     p.add_argument("--fps", type=int, default=30)
-    p.add_argument("--codec-fps", type=float, default=8.0)
     p.add_argument("--seconds", type=float, default=10.0)
     p.add_argument("--out", type=str, required=True)
-
-    p.add_argument("--gop", type=int, default=16)
+    
+    p.add_argument("--gop", type=int, default=12, help="Размер GOP")
+    p.add_argument("--b-frames", type=int, default=2, help="Количество B-кадров между I/P")
+    p.add_argument("--open-gop", action="store_true", help="Разрешить ссылки на предыдущий GOP")
+    
     p.add_argument("--bs", type=int, default=16)
     p.add_argument("--search", type=int, default=6)
     p.add_argument("--qi", type=int, default=40)
     p.add_argument("--qp", type=int, default=35)
-
+    p.add_argument("--qb", type=int, default=None)
+    
+    p.add_argument("--save-raw", action="store_true", help="Сохранить сырые кадры в отдельный файл")
+    
     args = p.parse_args(argv)
-    run_record(args.device, args.fps, args.codec_fps, args.seconds, args.out,
-               args.gop, args.bs, args.search, args.qi, args.qp)
+    run_record(args.device, args.fps, args.seconds, args.out,
+               args.gop, args.bs, args.search, args.qi, args.qp, args.qb,
+               args.b_frames, args.open_gop, args.save_raw)
+
+
+if __name__ == "__main__":
+    main()
